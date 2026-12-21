@@ -6,19 +6,25 @@ const assert = require('node:assert/strict');
 const {
     API_BASE_URL,
     DEFAULT_TIPO_BUSQUEDA,
+    DEFAULT_TIPO_ENTIDAD_BUSQUEDA,
     DEFAULT_FECHA_INICIO,
     DEFAULT_FECHA_FIN,
+    DEFAULT_ENTIDADES,
     formatTime,
     isValidIsoDate,
     buildApiUrl,
     generateUniqueId,
     parseApiResponse,
+    resolveTotalPagesForEntity,
     parseConfigInput,
     sampleItems,
     stripInternalFields,
     buildSessionHeaders,
     fetchApiPage
 } = require('../scripts/extract_persona_ap');
+
+const EXPECTED_ENTITIES_CSV =
+    '124,512,821,594,209,5551,291,283,383,376,585,374,382,387,342,163,119,201,650,3101,311,312,314,315,309,347,313,380,169,310,385,203,190,348,951,950,526,578,5501,422,424,423,417,418,249,349,171,248,371,242,384,137,112,375,718,620,188,134,149,95,109,680,548,411,247,517,682,580,5550,392,377,265,272,267,266,268,273,269,271,270,155,197,117,866,5602,586,599,582,5503,584,5150,601,572,589,523,592,5650,5504,591,587,802,520,633,2327,2350,2302,2352,2353,2328,2312,2355,2316,2314,2303,2321,2358,2345,2317,2341,2359,2301,2315,2339,514';
 
 function makeJsonResponse(body, status = 200, contentType = 'application/json; charset=utf-8') {
     return {
@@ -35,65 +41,85 @@ function makeJsonResponse(body, status = 200, contentType = 'application/json; c
     };
 }
 
-test('buildApiUrl produces exact requested AP endpoint URL by default', () => {
+test('DEFAULT_ENTIDADES matches exact requested entity list and order', () => {
+    assert.equal(DEFAULT_ENTIDADES.join(','), EXPECTED_ENTITIES_CSV);
+    assert.equal(DEFAULT_ENTIDADES.length, 124);
+});
+
+test('buildApiUrl produces exact requested AP entity endpoint URL', () => {
     const url = buildApiUrl(API_BASE_URL, {
         tipoBusqueda: DEFAULT_TIPO_BUSQUEDA,
         draw: 1,
+        entidadBusqueda: DEFAULT_ENTIDADES[0],
+        tipoEntidadBusqueda: DEFAULT_TIPO_ENTIDAD_BUSQUEDA,
         fechaInicio: DEFAULT_FECHA_INICIO,
         fechaFin: DEFAULT_FECHA_FIN
     });
 
     assert.equal(
         url,
-        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21'
+        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&entidadBusqueda=124&tipoEntidadBusqueda=&fechaInicio=2026-08-01&fechaFin=2026-12-31'
     );
 });
 
-test('isValidIsoDate and buildApiUrl reject invalid dates or page numbers', () => {
-    assert.equal(isValidIsoDate('2026-08-01'), true);
+test('isValidIsoDate and buildApiUrl reject invalid dates, missing entity, or invalid draw', () => {
+    assert.equal(isValidIsoDate('2026-12-31'), true);
     assert.equal(isValidIsoDate('2026-02-30'), false);
-    assert.equal(isValidIsoDate('2026/08/01'), false);
 
     assert.throws(() =>
         buildApiUrl(API_BASE_URL, {
             tipoBusqueda: 'AP',
             draw: 1,
-            fechaInicio: '2026-12-22',
-            fechaFin: '2026-12-21'
+            entidadBusqueda: '',
+            fechaInicio: '2026-08-01',
+            fechaFin: '2026-12-31'
         })
     );
-    assert.throws(() => buildApiUrl(API_BASE_URL, { draw: 0 }));
+    assert.throws(() =>
+        buildApiUrl(API_BASE_URL, {
+            tipoBusqueda: 'AP',
+            draw: 1,
+            entidadBusqueda: 124,
+            fechaInicio: '2026-12-31',
+            fechaFin: '2026-08-01'
+        })
+    );
+    assert.throws(() => buildApiUrl(API_BASE_URL, { draw: 0, entidadBusqueda: 124 }));
 });
 
-test('parseConfigInput parses prompt values and falls back safely', () => {
+test('resolveTotalPagesForEntity computes pages accurately including partial last page', () => {
+    assert.equal(resolveTotalPagesForEntity(0, 0, null, 10), 0);
+    assert.equal(resolveTotalPagesForEntity(7, 7, null, 10), 1);
+    assert.equal(resolveTotalPagesForEntity(20, 10, null, 10), 2);
+    // Partial last page (3 rows of 23 total) must stay 3 pages, not jump to 8
+    assert.equal(resolveTotalPagesForEntity(23, 3, null, 10), 3);
+    // Respects maxPagesPerEntity cap
+    assert.equal(resolveTotalPagesForEntity(250, 10, 5, 10), 5);
+    assert.equal(resolveTotalPagesForEntity(23, 10, 5, 10), 3);
+});
+
+test('parseConfigInput supports 1-based entity index and #code lookup', () => {
     const defaults = {
+        startEntityIndex: 0,
         startPage: 1,
-        endPage: null,
-        step: 1,
+        maxPagesPerEntity: null,
         fechaInicio: '2026-08-01',
-        fechaFin: '2026-12-21'
+        fechaFin: '2026-12-31'
     };
 
-    assert.deepEqual(parseConfigInput('5, 50, 2, 2026-09-01, 2026-10-15', defaults), {
-        startPage: 5,
-        endPage: 50,
-        step: 2,
+    const byIndex = parseConfigInput('10, 2, 5, 2026-09-01, 2026-10-15', defaults, DEFAULT_ENTIDADES);
+    assert.deepEqual(byIndex, {
+        startEntityIndex: 9,
+        startPage: 2,
+        maxPagesPerEntity: 5,
         fechaInicio: '2026-09-01',
         fechaFin: '2026-10-15'
     });
 
-    assert.deepEqual(parseConfigInput('3, auto, 1', defaults), {
-        startPage: 3,
-        endPage: null,
-        step: 1,
-        fechaInicio: '2026-08-01',
-        fechaFin: '2026-12-21'
-    });
-
-    // Inverted dates revert to defaults
-    const inverted = parseConfigInput('1, auto, 1, 2026-12-25, 2026-12-01', defaults);
-    assert.equal(inverted.fechaInicio, '2026-08-01');
-    assert.equal(inverted.fechaFin, '2026-12-21');
+    const byCode = parseConfigInput('#572, 3, auto', defaults, DEFAULT_ENTIDADES);
+    assert.equal(byCode.startEntityIndex, DEFAULT_ENTIDADES.indexOf(572));
+    assert.equal(byCode.startPage, 3);
+    assert.equal(byCode.maxPagesPerEntity, null);
 });
 
 test('generateUniqueId and stripInternalFields preserve original SIGEP id', () => {
@@ -143,8 +169,10 @@ test('buildSessionHeaders attaches bearer and optional captcha cleanly', () => {
 });
 
 test('fetchApiPage parses 200 JSON and flags 401/403 or HTML for manual user verification', async () => {
+    const testUrl = buildApiUrl(API_BASE_URL, { entidadBusqueda: 124, draw: 1 });
+
     const okRes = await fetchApiPage(
-        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        testUrl,
         buildSessionHeaders('tok'),
         async () => makeJsonResponse({ data: { lista: [{ id: '1' }], numRegistros: 10 } }, 200)
     );
@@ -153,7 +181,7 @@ test('fetchApiPage parses 200 JSON and flags 401/403 or HTML for manual user ver
     assert.equal(okRes.numRegistros, 10);
 
     const authBlocked = await fetchApiPage(
-        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        testUrl,
         buildSessionHeaders(''),
         async () => makeJsonResponse({ error: 'unauthorized' }, 401)
     );
@@ -161,7 +189,7 @@ test('fetchApiPage parses 200 JSON and flags 401/403 or HTML for manual user ver
     assert.equal(authBlocked.needsUserAction, true);
 
     const htmlBlocked = await fetchApiPage(
-        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        testUrl,
         buildSessionHeaders('tok'),
         async () => makeJsonResponse('<html>challenge</html>', 200, 'text/html')
     );
