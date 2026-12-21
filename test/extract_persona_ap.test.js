@@ -2,27 +2,23 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
 const {
-    DEFAULT_API_BASE_URL,
+    API_BASE_URL,
     DEFAULT_TIPO_BUSQUEDA,
     DEFAULT_FECHA_INICIO,
     DEFAULT_FECHA_FIN,
+    formatTime,
     isValidIsoDate,
     buildApiUrl,
-    buildRequestHeaders,
-    buildRecordKey,
+    generateUniqueId,
     parseApiResponse,
-    extractPersonaAP,
-    parseCliArgs
+    parseConfigInput,
+    sampleItems,
+    stripInternalFields,
+    buildSessionHeaders,
+    fetchApiPage
 } = require('../scripts/extract_persona_ap');
-
-function makeTempDir() {
-    return fs.mkdtempSync(path.join(os.tmpdir(), 'sigep-ap-test-'));
-}
 
 function makeJsonResponse(body, status = 200, contentType = 'application/json; charset=utf-8') {
     return {
@@ -39,14 +35,8 @@ function makeJsonResponse(body, status = 200, contentType = 'application/json; c
     };
 }
 
-const silentLogger = {
-    log() {},
-    warn() {},
-    error() {}
-};
-
-test('buildApiUrl matches exact requested AP endpoint with default params', () => {
-    const url = buildApiUrl(DEFAULT_API_BASE_URL, {
+test('buildApiUrl produces exact requested AP endpoint URL by default', () => {
+    const url = buildApiUrl(API_BASE_URL, {
         tipoBusqueda: DEFAULT_TIPO_BUSQUEDA,
         draw: 1,
         fechaInicio: DEFAULT_FECHA_INICIO,
@@ -59,215 +49,129 @@ test('buildApiUrl matches exact requested AP endpoint with default params', () =
     );
 });
 
-test('isValidIsoDate and buildApiUrl reject malformed or inverted dates', () => {
+test('isValidIsoDate and buildApiUrl reject invalid dates or page numbers', () => {
     assert.equal(isValidIsoDate('2026-08-01'), true);
     assert.equal(isValidIsoDate('2026-02-30'), false);
-    assert.equal(isValidIsoDate('01-08-2026'), false);
+    assert.equal(isValidIsoDate('2026/08/01'), false);
 
     assert.throws(() =>
-        buildApiUrl(DEFAULT_API_BASE_URL, {
+        buildApiUrl(API_BASE_URL, {
             tipoBusqueda: 'AP',
             draw: 1,
             fechaInicio: '2026-12-22',
             fechaFin: '2026-12-21'
         })
     );
-
-    assert.throws(() =>
-        buildApiUrl(DEFAULT_API_BASE_URL, {
-            tipoBusqueda: 'AP',
-            draw: 0,
-            fechaInicio: '2026-08-01',
-            fechaFin: '2026-12-21'
-        })
-    );
+    assert.throws(() => buildApiUrl(API_BASE_URL, { draw: 0 }));
 });
 
-test('buildRequestHeaders formats optional bearer and captcha tokens cleanly', () => {
-    const basic = buildRequestHeaders();
-    assert.equal(basic.Authorization, undefined);
-    assert.equal(basic.Captcha, undefined);
+test('parseConfigInput parses prompt values and falls back safely', () => {
+    const defaults = {
+        startPage: 1,
+        endPage: null,
+        step: 1,
+        fechaInicio: '2026-08-01',
+        fechaFin: '2026-12-21'
+    };
 
-    const withTokens = buildRequestHeaders({
-        bearerToken: 'Bearer abc123',
-        captchaToken: 'tok-xyz'
+    assert.deepEqual(parseConfigInput('5, 50, 2, 2026-09-01, 2026-10-15', defaults), {
+        startPage: 5,
+        endPage: 50,
+        step: 2,
+        fechaInicio: '2026-09-01',
+        fechaFin: '2026-10-15'
     });
-    assert.equal(withTokens.Authorization, 'bearer abc123');
-    assert.equal(withTokens.Captcha, 'tok-xyz');
+
+    assert.deepEqual(parseConfigInput('3, auto, 1', defaults), {
+        startPage: 3,
+        endPage: null,
+        step: 1,
+        fechaInicio: '2026-08-01',
+        fechaFin: '2026-12-21'
+    });
+
+    // Inverted dates revert to defaults
+    const inverted = parseConfigInput('1, auto, 1, 2026-12-25, 2026-12-01', defaults);
+    assert.equal(inverted.fechaInicio, '2026-08-01');
+    assert.equal(inverted.fechaFin, '2026-12-21');
 });
 
-test('parseApiResponse handles both nested data envelope and flat payload', () => {
-    const nested = parseApiResponse({
-        data: { lista: [{ id: '1' }], numRegistros: 25 }
-    });
-    assert.deepEqual(nested, { lista: [{ id: '1' }], numRegistros: 25 });
-
-    const flat = parseApiResponse({
-        lista: [{ id: '2' }, { id: '3' }],
-        numRegistros: '2'
-    });
-    assert.deepEqual(flat, { lista: [{ id: '2' }, { id: '3' }], numRegistros: 2 });
-});
-
-test('buildRecordKey normalizes whitespace and casing for deduplication', () => {
-    const keyA = buildRecordKey({
-        id: '10',
+test('generateUniqueId and stripInternalFields preserve original SIGEP id', () => {
+    const rec = {
+        id: '241052',
+        memorandum: 11453,
         entidad: 572,
         razonSocial: 'QUISPE  CORANI MARLENE',
         monto: 3300
+    };
+    const key1 = generateUniqueId(rec);
+    const key2 = generateUniqueId({ ...rec, razonSocial: 'quispe corani marlene' });
+    assert.equal(key1, key2);
+
+    const cleaned = stripInternalFields({ ...rec, _dedupId: key1 });
+    assert.equal(cleaned.id, '241052');
+    assert.equal('_dedupId' in cleaned, false);
+});
+
+test('parseApiResponse supports nested data envelope and flat payloads', () => {
+    assert.deepEqual(parseApiResponse({ data: { lista: [{ id: '1' }], numRegistros: 120 } }), {
+        lista: [{ id: '1' }],
+        numRegistros: 120
     });
-    const keyB = buildRecordKey({
-        id: '10',
-        entidad: 572,
-        razonSocial: 'quispe corani marlene',
-        monto: 3300
+    assert.deepEqual(parseApiResponse({ lista: [{ id: '2' }], numRegistros: '15' }), {
+        lista: [{ id: '2' }],
+        numRegistros: 15
     });
-    assert.equal(keyA, keyB);
 });
 
-test('extractPersonaAP paginates automatically via numRegistros and deduplicates records', async () => {
-    const tmpDir = makeTempDir();
-    const outputFile = path.join(tmpDir, 'ap.jsonl');
-    const statusFile = path.join(tmpDir, 'status.json');
-    const requestedUrls = [];
-
-    const pages = {
-        1: { data: { numRegistros: 4, lista: [{ id: '1', nombres: 'ANA' }, { id: '2', nombres: 'LUIS' }] } },
-        2: { data: { numRegistros: 4, lista: [{ id: '2', nombres: 'LUIS' }, { id: '3', nombres: 'SOL' }] } }
-    };
-
-    const fetchImpl = async (url) => {
-        requestedUrls.push(url);
-        const draw = Number(new URL(url).searchParams.get('draw'));
-        return makeJsonResponse(pages[draw]);
-    };
-
-    try {
-        const summary = await extractPersonaAP(
-            {
-                outputFile,
-                statusFile,
-                delayMs: 0,
-                resume: false
-            },
-            { fetchImpl, sleepFn: async () => {}, logger: silentLogger }
-        );
-
-        assert.equal(summary.status, 'COMPLETED');
-        assert.equal(summary.pagesProcessed, 2);
-        assert.equal(summary.newRecordsSaved, 3);
-        assert.equal(summary.totalSaved, 3);
-        assert.equal(summary.endPage, 2);
-        assert.equal(requestedUrls.length, 2);
-        assert.equal(
-            requestedUrls[0],
-            'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21'
-        );
-
-        const lines = fs.readFileSync(outputFile, 'utf8').trim().split('\n');
-        assert.equal(lines.length, 3);
-
-        const savedStatus = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
-        assert.equal(savedStatus.status, 'COMPLETED');
-        assert.equal(savedStatus.totalSaved, 3);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+test('sampleItems selects k unique items without mutating input', () => {
+    const input = [1, 2, 3, 4, 5];
+    const sample = sampleItems(input, 3, () => 0);
+    assert.deepEqual(input, [1, 2, 3, 4, 5]);
+    assert.equal(sample.length, 3);
+    assert.equal(new Set(sample).size, 3);
 });
 
-test('extractPersonaAP stops immediately with BLOCKED status on HTTP 401/403', async () => {
-    const tmpDir = makeTempDir();
-    const outputFile = path.join(tmpDir, 'ap.jsonl');
-    const statusFile = path.join(tmpDir, 'status.json');
-    let attempts = 0;
+test('buildSessionHeaders attaches bearer and optional captcha cleanly', () => {
+    const headers = buildSessionHeaders('Bearer my-token', 'cap-1');
+    assert.equal(headers.Authorization, 'bearer my-token');
+    assert.equal(headers.Captcha, 'cap-1');
 
-    const fetchImpl = async () => {
-        attempts++;
-        return makeJsonResponse({ message: 'Unauthorized' }, 401);
-    };
-
-    try {
-        const summary = await extractPersonaAP(
-            { outputFile, statusFile, delayMs: 0, maxRetries: 3, resume: false },
-            { fetchImpl, sleepFn: async () => {}, logger: silentLogger }
-        );
-
-        assert.equal(summary.status, 'BLOCKED');
-        assert.equal(attempts, 1);
-        assert.match(summary.stopReason, /HTTP 401/);
-
-        const savedStatus = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
-        assert.equal(savedStatus.status, 'BLOCKED');
-        assert.equal(savedStatus.nextPage, 1);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const empty = buildSessionHeaders('', '');
+    assert.equal(empty.Authorization, undefined);
+    assert.equal(empty.Captcha, undefined);
 });
 
-test('extractPersonaAP retries transient 503 errors and resumes from saved status', async () => {
-    const tmpDir = makeTempDir();
-    const outputFile = path.join(tmpDir, 'ap.jsonl');
-    const statusFile = path.join(tmpDir, 'status.json');
-
-    // Simulate prior partial run
-    fs.writeFileSync(outputFile, JSON.stringify({ id: '1', nombres: 'ANA' }) + '\n', 'utf8');
-    fs.writeFileSync(
-        statusFile,
-        JSON.stringify({
-            tipoBusqueda: DEFAULT_TIPO_BUSQUEDA,
-            fechaInicio: DEFAULT_FECHA_INICIO,
-            fechaFin: DEFAULT_FECHA_FIN,
-            nextPage: 2,
-            status: 'PAUSED'
-        }),
-        'utf8'
+test('fetchApiPage parses 200 JSON and flags 401/403 or HTML for manual user verification', async () => {
+    const okRes = await fetchApiPage(
+        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        buildSessionHeaders('tok'),
+        async () => makeJsonResponse({ data: { lista: [{ id: '1' }], numRegistros: 10 } }, 200)
     );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.lista.length, 1);
+    assert.equal(okRes.numRegistros, 10);
 
-    let callCount = 0;
-    const requestedDraws = [];
-    const fetchImpl = async (url) => {
-        callCount++;
-        const draw = Number(new URL(url).searchParams.get('draw'));
-        requestedDraws.push(draw);
-        if (callCount === 1) {
-            return makeJsonResponse({ error: 'busy' }, 503);
-        }
-        return makeJsonResponse({
-            data: { numRegistros: 2, lista: [{ id: '2', nombres: 'LUIS' }] }
-        });
-    };
+    const authBlocked = await fetchApiPage(
+        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        buildSessionHeaders(''),
+        async () => makeJsonResponse({ error: 'unauthorized' }, 401)
+    );
+    assert.equal(authBlocked.ok, false);
+    assert.equal(authBlocked.needsUserAction, true);
 
-    try {
-        const summary = await extractPersonaAP(
-            { outputFile, statusFile, endPage: 2, delayMs: 0, retryDelayMs: 0, resume: true },
-            { fetchImpl, sleepFn: async () => {}, logger: silentLogger }
-        );
-
-        assert.equal(summary.status, 'COMPLETED');
-        assert.deepEqual(requestedDraws, [2, 2]);
-        assert.equal(summary.newRecordsSaved, 1);
-        assert.equal(summary.totalSaved, 2);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const htmlBlocked = await fetchApiPage(
+        'https://sigep.gob.bo/rsportaltransparencia/api/v1/persona/lista?tipoBusqueda=AP&draw=1&fechaInicio=2026-08-01&fechaFin=2026-12-21',
+        buildSessionHeaders('tok'),
+        async () => makeJsonResponse('<html>challenge</html>', 200, 'text/html')
+    );
+    assert.equal(htmlBlocked.ok, false);
+    assert.equal(htmlBlocked.needsUserAction, true);
 });
 
-test('parseCliArgs parses flags and falls back to defaults', () => {
-    const defaults = parseCliArgs([], {});
-    assert.equal(defaults.tipoBusqueda, 'AP');
-    assert.equal(defaults.fechaInicio, '2026-08-01');
-    assert.equal(defaults.fechaFin, '2026-12-21');
-    assert.equal(defaults.startPage, 1);
-    assert.equal(defaults.endPage, null);
-
-    const custom = parseCliArgs(
-        ['--fecha-inicio', '2026-09-01', '--fecha-fin', '2026-10-01', '--start-page', '3', '--end-page', '5', '--dry-run'],
-        {}
-    );
-    assert.equal(custom.fechaInicio, '2026-09-01');
-    assert.equal(custom.fechaFin, '2026-10-01');
-    assert.equal(custom.startPage, 3);
-    assert.equal(custom.endPage, 5);
-    assert.equal(custom.dryRun, true);
-    assert.equal(custom.startPageExplicit, true);
+test('formatTime formats seconds, minutes, and hours cleanly', () => {
+    assert.equal(formatTime(45000), '45s');
+    assert.equal(formatTime(125000), '2m 5s');
+    assert.equal(formatTime(3665000), '1h 1m 5s');
+    assert.equal(formatTime(-1), '--');
 });

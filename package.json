@@ -5,7 +5,6 @@
   "main": "server_scraper.js",
   "scripts": {
     "start": "node server_scraper.js",
-    "extract:ap": "node scripts/extract_persona_ap.js",
     "test": "node --test"
   },
   "dependencies": {
