@@ -284,14 +284,15 @@
 
     const getTurnstileToken = (turnstile = globalScope.turnstile, timeoutMs = TURNSTILE_TIMEOUT, sitekey = TURNSTILE_SITEKEY) => {
         if (!turnstile || typeof turnstile.render !== 'function') {
-            return Promise.resolve('');
+            return Promise.resolve({ token: '', error: 'turnstile-no-disponible' });
         }
         if (typeof document === 'undefined') {
-            return Promise.resolve('');
+            return Promise.resolve({ token: '', error: 'sin-document' });
         }
 
         return new Promise((resolve) => {
             const container = document.createElement('div');
+            container.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:999998;';
             document.body.appendChild(container);
             let widgetId = null;
             let settled = false;
@@ -305,22 +306,24 @@
                 }
                 if (container.parentNode) container.parentNode.removeChild(container);
             };
-            const finish = (token) => {
+            const finish = (token, error) => {
                 if (settled) return;
                 settled = true;
                 cleanup();
-                resolve(token);
+                resolve({ token: token || '', error: error || null });
             };
-            const timer = setTimeout(() => finish(''), timeoutMs);
+            const timer = setTimeout(() => finish('', 'timeout'), timeoutMs);
 
             try {
                 widgetId = turnstile.render(container, {
                     sitekey,
-                    callback: (token) => finish(token || ''),
-                    'error-callback': () => finish('')
+                    callback: (token) => finish(token || '', token ? null : 'token-vacio'),
+                    'error-callback': (err) => finish('', `turnstile-error:${err || 'unknown'}`),
+                    'expired-callback': () => finish('', 'expired'),
+                    'timeout-callback': () => finish('', 'turnstile-timeout')
                 });
-            } catch {
-                finish('');
+            } catch (e) {
+                finish('', `render-exception:${e && e.message ? e.message : e}`);
             }
         });
     };
@@ -731,24 +734,47 @@
             fechaFin: (savedProgress && isValidIsoDate(savedProgress.fechaFin) && savedProgress.fechaFin) || fileConfig.fechaFin
         };
 
-        // 2. Configuración interactiva por prompt
+        // 2. Configuración interactiva (modal con auto-aceptación)
         let config = defaultConfig;
         if (fileConfig.promptForConfig) {
             try {
                 const suggestedCode = entidades[defaultConfig.startEntityIndex];
-                const inputVal = prompt(
-                    `🏛️ SIGEP Extractor AP (${entidades.length} entidades) - Configuración\n\n` +
-                        `Registros en BD local: ${window.sigepDataMap.size.toLocaleString()}\n` +
-                        `Introduce: indiceEntidad (1-${entidades.length} o #codigo), pagInicio, maxPagPorEntidad, fechaInicio, fechaFin\n` +
-                        `Sugerido actual: #${defaultConfig.startEntityIndex + 1} (entidad ${suggestedCode}), pág ${defaultConfig.startPage}\n` +
-                        `Ejemplos:\n` +
-                        `  - "1, 1, auto, 2026-08-01, 2026-12-31"\n` +
-                        `  - "#572, 1, auto" (iniciar desde entidad código 572)`,
-                    `${defaultConfig.startEntityIndex + 1}, ${defaultConfig.startPage}, ${defaultConfig.maxPagesPerEntity ?? 'auto'}, ${defaultConfig.fechaInicio}, ${defaultConfig.fechaFin}`
-                );
+                const suggestedValue = `${defaultConfig.startEntityIndex + 1}, ${defaultConfig.startPage}, ${defaultConfig.maxPagesPerEntity ?? 'auto'}, ${defaultConfig.fechaInicio}, ${defaultConfig.fechaFin}`;
+                const timeoutMs = 60000;
+
+                const inputVal = await new Promise((resolve) => {
+                    const existing = document.getElementById('sigep-config-modal');
+                    if (existing) existing.remove();
+                    const overlay = document.createElement('div');
+                    overlay.id = 'sigep-config-modal';
+                    overlay.style.cssText = 'position:fixed;inset:0;z-index:1000000;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;';
+                    overlay.innerHTML = ''
+                        + '<div style="background:#0f172a;color:#f8fafc;padding:20px 22px;border-radius:14px;border:1px solid #334155;width:min(560px,92vw);box-shadow:0 20px 40px rgba(0,0,0,.45);">'
+                        + `<div style="font-weight:700;color:#38bdf8;font-size:16px;margin-bottom:8px;">SIGEP Extractor AP (${entidades.length} entidades)</div>`
+                        + `<div style="font-size:12px;color:#cbd5e1;line-height:1.45;margin-bottom:10px;">Registros en BD local: <strong>${window.sigepDataMap.size.toLocaleString()}</strong><br>Formato: <code>indiceEntidad(1-${entidades.length} o #codigo), pagInicio, maxPagPorEntidad, fechaInicio, fechaFin</code><br>Sugerido: #${defaultConfig.startEntityIndex + 1} (entidad ${suggestedCode}), pág ${defaultConfig.startPage}</div>`
+                        + `<input id="sigep-config-input" value="${suggestedValue}" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:13px;margin-bottom:12px;" />`
+                        + '<div style="display:flex;gap:8px;align-items:center;">'
+                        + '<button id="sigep-config-ok" style="background:#0284c7;border:none;color:white;padding:8px 14px;border-radius:8px;font-weight:700;cursor:pointer;">Continuar</button>'
+                        + '<span id="sigep-config-timer" style="font-size:12px;color:#94a3b8;">Se aceptará automáticamente en 60s</span>'
+                        + '</div></div>';
+                    document.body.appendChild(overlay);
+                    const input = document.getElementById('sigep-config-input');
+                    const timerEl = document.getElementById('sigep-config-timer');
+                    let remaining = 60;
+                    let done = false;
+                    const finish = (val) => { if (done) return; done = true; clearInterval(iv); overlay.remove(); resolve(val); };
+                    document.getElementById('sigep-config-ok').onclick = () => finish(input.value);
+                    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value); });
+                    input.focus(); input.select();
+                    const iv = setInterval(() => {
+                        remaining -= 1;
+                        if (remaining <= 0) { console.warn('⚠️ Sin respuesta en 60s; se usará la configuración mostrada.'); finish(input.value || suggestedValue); return; }
+                        timerEl.textContent = `Se aceptará automáticamente en ${remaining}s`;
+                    }, 1000);
+                });
                 config = parseConfigInput(inputVal, defaultConfig, entidades);
             } catch {
-                console.warn('⚠️ Prompt cancelado o no disponible, usando configuración por defecto.');
+                console.warn('⚠️ No se pudo mostrar configuración interactiva, usando configuración por defecto.');
             }
         } else {
             console.log('⚙️ Configuración cargada desde archivo/global (sin prompt).');
@@ -836,8 +862,8 @@
 
                     try {
                         const accessToken = sessionStorage.getItem('ps_accessToken') || '';
-                        const turnstileToken = await getTurnstileToken(window.turnstile, turnstileTimeoutMs, turnstileSitekey);
-                        const captchaToken = window.__sigepCaptchaToken || turnstileToken;
+                        const turnstileResult = await getTurnstileToken(window.turnstile, turnstileTimeoutMs, turnstileSitekey);
+                        const captchaToken = window.__sigepCaptchaToken || turnstileResult.token;
                         if (!captchaToken) {
                             window.__sigepScrapingPaused = true;
                             updateHUD({
@@ -847,7 +873,7 @@
                                 status: 'Verificación',
                                 detail: 'No se pudo generar el token CAPTCHA. Complete la verificación en la página y pulse Reanudar.'
                             });
-                            console.warn('⚠️ No se pudo obtener token de Turnstile; configure window.__sigepCaptchaToken manualmente.');
+                            console.warn(`⚠️ No se pudo obtener token de Turnstile (${turnstileResult.error}); configure window.__sigepCaptchaToken manualmente.`);
                             while (window.__sigepScrapingPaused && window.__sigepScrapingActive) {
                                 await sleep(1000);
                             }
