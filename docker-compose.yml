@@ -13,13 +13,18 @@ services:
       - RESOLUTION=1600x1000x24
       - OUTPUT_FILE=/app/data/sigep_export.jsonl
       - DELAY_BETWEEN_PAGES=1800
-      # Configuración de rango y muestreo (opcional, si se dejan vacíos pregunta al iniciar)
+      # Configuración de rango y muestreo (modo SP integrado)
       - START_PAGE=${START_PAGE:-}
       - END_PAGE=${END_PAGE:-}
       - PAGE_STEP=${PAGE_STEP:-1}
       - SAMPLE_SIZE=${SAMPLE_SIZE:-0}
+      # Script de consola a inyectar automáticamente (vacío = modo extractor SP integrado)
+      - INJECT_SCRIPT=${INJECT_SCRIPT:-/app/scripts/extract_persona_ap.js}
+      - SIGEP_AP_CONFIG_PATH=${SIGEP_AP_CONFIG_PATH:-/app/config/sigep_ap.config.json}
     volumes:
       - ./data:/app/data
+      - ./scripts:/app/scripts:ro
+      - ./config:/app/config:ro
       - ./server_scraper.js:/app/server_scraper.js:ro
       - ./sampling.js:/app/sampling.js:ro
       - ./entrypoint.sh:/app/entrypoint.sh:ro

@@ -15,8 +15,11 @@
     const DEFAULT_BATCH_SIZE = 10;
     const MIN_PAGE_DELAY = 1500; // ms mínimo entre páginas
     const MAX_PAGE_DELAY = 2600; // ms máximo (jitter humano)
-    const REQUEST_TIMEOUT = 30000; // ms de espera máxima por petición HTTP
+    const REQUEST_TIMEOUT = 120000; // ms de espera máxima por petición HTTP
+    const TURNSTILE_SITEKEY = '0x4AAAAAACHbHIeBTaDEpzYc';
+    const TURNSTILE_TIMEOUT = 15000; // ms de espera máxima para resolver Turnstile
     const MAX_PAGE_RETRIES = 5; // reintentos ante fallos transitorios antes de pausar
+    const MAX_RECOVERY_CYCLES = 3; // reinicios automáticos extra tras agotar reintentos
     const AUTO_DOWNLOAD_INTERVAL = 3000; // descarga snapshot cada N registros
     const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -211,6 +214,39 @@
         return config;
     };
 
+    const normalizeRuntimeConfig = (raw = {}, defaults = {}) => {
+        const merged = { ...defaults, ...(raw && typeof raw === 'object' ? raw : {}) };
+        const entidades = Array.isArray(merged.entidades) && merged.entidades.length > 0 ? merged.entidades : defaults.entidades;
+        let startEntityIndex = Number.isInteger(merged.startEntityIndex) ? merged.startEntityIndex : defaults.startEntityIndex;
+        if (merged.startEntityCode !== undefined && merged.startEntityCode !== null && merged.startEntityCode !== '') {
+            const codeIdx = entidades.indexOf(Number(merged.startEntityCode));
+            if (codeIdx !== -1) startEntityIndex = codeIdx;
+        }
+        if (startEntityIndex < 0 || startEntityIndex >= entidades.length) startEntityIndex = defaults.startEntityIndex;
+
+        const startPage = Number.isInteger(merged.startPage) && merged.startPage >= 1 ? merged.startPage : defaults.startPage;
+        const maxPagesPerEntity =
+            merged.maxPagesPerEntity === null || merged.maxPagesPerEntity === undefined || merged.maxPagesPerEntity === 'auto'
+                ? null
+                : (Number.isInteger(merged.maxPagesPerEntity) && merged.maxPagesPerEntity >= 1 ? merged.maxPagesPerEntity : defaults.maxPagesPerEntity);
+
+        const fechaInicio = isValidIsoDate(merged.fechaInicio) ? merged.fechaInicio : defaults.fechaInicio;
+        const fechaFin = isValidIsoDate(merged.fechaFin) ? merged.fechaFin : defaults.fechaFin;
+
+        return {
+            ...merged,
+            entidades,
+            startEntityIndex,
+            startPage,
+            maxPagesPerEntity,
+            fechaInicio: fechaInicio <= fechaFin ? fechaInicio : defaults.fechaInicio,
+            fechaFin: fechaInicio <= fechaFin ? fechaFin : defaults.fechaFin,
+            resumeFromSavedProgress: merged.resumeFromSavedProgress !== false,
+            useExistingIndexedDB: merged.useExistingIndexedDB !== false,
+            promptForConfig: merged.promptForConfig !== false
+        };
+    };
+
     const sampleItems = (allItems, sampleSize = 100, rng = Math.random) => {
         const k = Math.max(0, Math.min(sampleSize, allItems.length));
         const pool = [...allItems];
@@ -246,15 +282,73 @@
         return headers;
     };
 
-    const fetchApiPage = async (url, headers, fetchImpl = globalScope.fetch) => {
+    const getTurnstileToken = (turnstile = globalScope.turnstile, timeoutMs = TURNSTILE_TIMEOUT, sitekey = TURNSTILE_SITEKEY) => {
+        if (!turnstile || typeof turnstile.render !== 'function') {
+            return Promise.resolve('');
+        }
+        if (typeof document === 'undefined') {
+            return Promise.resolve('');
+        }
+
+        return new Promise((resolve) => {
+            const container = document.createElement('div');
+            document.body.appendChild(container);
+            let widgetId = null;
+            let settled = false;
+
+            const cleanup = () => {
+                clearTimeout(timer);
+                if (widgetId !== null && typeof turnstile.remove === 'function') {
+                    try {
+                        turnstile.remove(widgetId);
+                    } catch {}
+                }
+                if (container.parentNode) container.parentNode.removeChild(container);
+            };
+            const finish = (token) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(token);
+            };
+            const timer = setTimeout(() => finish(''), timeoutMs);
+
+            try {
+                widgetId = turnstile.render(container, {
+                    sitekey,
+                    callback: (token) => finish(token || ''),
+                    'error-callback': () => finish('')
+                });
+            } catch {
+                finish('');
+            }
+        });
+    };
+
+    const resolveApiErrorMessage = (json) => {
+        const errores = json && json.data && json.data.errores;
+        if (Array.isArray(errores) && errores.length > 0) {
+            return errores.map((e) => e.mensaje || e.causa || 'Error desconocido').join('; ');
+        }
+        return null;
+    };
+
+    const fetchApiPage = async (url, headers, fetchImpl = globalScope.fetch, timeoutMs = REQUEST_TIMEOUT) => {
+        let timedOut = false;
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT) : null;
+        const timer = controller
+            ? setTimeout(() => {
+                  timedOut = true;
+                  controller.abort();
+              }, timeoutMs)
+            : null;
 
         try {
             const response = await fetchImpl(url, {
                 method: 'GET',
                 headers,
                 credentials: 'same-origin',
+                cache: 'no-store',
                 signal: controller ? controller.signal : undefined
             });
 
@@ -268,11 +362,16 @@
             }
 
             if (!response.ok) {
+                let apiMessage = null;
+                try {
+                    apiMessage = resolveApiErrorMessage(await response.json());
+                } catch {}
+                const tokenMissing = apiMessage && /token/i.test(apiMessage);
                 return {
                     ok: false,
                     status: response.status,
-                    needsUserAction: false,
-                    error: `HTTP ${response.status}`
+                    needsUserAction: tokenMissing,
+                    error: `HTTP ${response.status}${apiMessage ? ` (${apiMessage})` : ''}`
                 };
             }
 
@@ -293,6 +392,16 @@
             const json = await response.json();
             const { lista, numRegistros } = parseApiResponse(json);
             return { ok: true, status: response.status, lista, numRegistros };
+        } catch (err) {
+            if (err && err.name === 'AbortError' && timedOut) {
+                return {
+                    ok: false,
+                    status: 0,
+                    needsUserAction: false,
+                    error: `Timeout tras ${timeoutMs / 1000}s esperando la API`
+                };
+            }
+            throw err;
         } finally {
             if (timer) clearTimeout(timer);
         }
@@ -319,6 +428,8 @@
             sampleItems,
             stripInternalFields,
             buildSessionHeaders,
+            getTurnstileToken,
+            resolveApiErrorMessage,
             fetchApiPage
         };
     }
@@ -552,15 +663,41 @@
     // EJECUCIÓN PRINCIPAL (NAVEGADOR)
     // ==========================================
     (async function runBrowserExtractor() {
-        const entidades = [...DEFAULT_ENTIDADES];
+        const runtimeDefaults = {
+            entidades: [...DEFAULT_ENTIDADES],
+            tipoBusqueda: DEFAULT_TIPO_BUSQUEDA,
+            tipoEntidadBusqueda: DEFAULT_TIPO_ENTIDAD_BUSQUEDA,
+            fechaInicio: DEFAULT_FECHA_INICIO,
+            fechaFin: DEFAULT_FECHA_FIN,
+            turnstileSitekey: TURNSTILE_SITEKEY,
+            startEntityIndex: 0,
+            startEntityCode: null,
+            startPage: 1,
+            maxPagesPerEntity: null,
+            resumeFromSavedProgress: true,
+            useExistingIndexedDB: true,
+            promptForConfig: true,
+            batchSize: DEFAULT_BATCH_SIZE,
+            minPageDelayMs: MIN_PAGE_DELAY,
+            maxPageDelayMs: MAX_PAGE_DELAY,
+            requestTimeoutMs: REQUEST_TIMEOUT,
+            turnstileTimeoutMs: TURNSTILE_TIMEOUT,
+            maxPageRetries: MAX_PAGE_RETRIES,
+            maxRecoveryCycles: MAX_RECOVERY_CYCLES,
+            autoDownloadInterval: AUTO_DOWNLOAD_INTERVAL
+        };
+
+        const fileConfig = normalizeRuntimeConfig(globalScope.SIGEP_AP_CONFIG || {}, runtimeDefaults);
+        const entidades = [...fileConfig.entidades];
+
         console.log(
-            `🚀 Iniciando SIGEP Extractor AP (${entidades.length} entidades, ${DEFAULT_FECHA_INICIO}..${DEFAULT_FECHA_FIN})...`
+            `🚀 Iniciando SIGEP Extractor AP (${entidades.length} entidades, ${fileConfig.fechaInicio}..${fileConfig.fechaFin})...`
         );
         createOrUpdateHUD();
 
         // 1. Inicializar IndexedDB y cargar progreso previo
         const db = await initDB();
-        const storedList = await loadAllRecordsFromDB(db);
+        const storedList = fileConfig.useExistingIndexedDB ? await loadAllRecordsFromDB(db) : [];
 
         window.sigepDataMap = new Map();
         storedList.forEach((item) => {
@@ -569,51 +706,70 @@
             window.sigepDataMap.set(dedupId, item);
         });
 
-        console.log(`📂 Base de datos cargada con ${window.sigepDataMap.size} registros previos.`);
+        console.log(
+            `📂 Base de datos ${fileConfig.useExistingIndexedDB ? 'cargada' : 'omitida por configuración'} con ${window.sigepDataMap.size} registros previos.`
+        );
 
-        const savedProgress = loadSavedProgress();
+        const savedProgress = fileConfig.resumeFromSavedProgress ? loadSavedProgress() : null;
         const suggestedEntityIdx =
             savedProgress &&
             Number.isInteger(savedProgress.entityIndex) &&
             savedProgress.entityIndex >= 0 &&
             savedProgress.entityIndex < entidades.length
                 ? savedProgress.entityIndex
-                : 0;
+                : fileConfig.startEntityIndex;
         const suggestedStartPage =
             savedProgress && Number.isInteger(savedProgress.page) && savedProgress.page >= 1
                 ? savedProgress.page
-                : 1;
+                : fileConfig.startPage;
 
         const defaultConfig = {
             startEntityIndex: suggestedEntityIdx,
             startPage: suggestedStartPage,
-            maxPagesPerEntity: null,
-            fechaInicio: (savedProgress && isValidIsoDate(savedProgress.fechaInicio) && savedProgress.fechaInicio) || DEFAULT_FECHA_INICIO,
-            fechaFin: (savedProgress && isValidIsoDate(savedProgress.fechaFin) && savedProgress.fechaFin) || DEFAULT_FECHA_FIN
+            maxPagesPerEntity: fileConfig.maxPagesPerEntity,
+            fechaInicio: (savedProgress && isValidIsoDate(savedProgress.fechaInicio) && savedProgress.fechaInicio) || fileConfig.fechaInicio,
+            fechaFin: (savedProgress && isValidIsoDate(savedProgress.fechaFin) && savedProgress.fechaFin) || fileConfig.fechaFin
         };
 
         // 2. Configuración interactiva por prompt
         let config = defaultConfig;
-        try {
-            const suggestedCode = entidades[defaultConfig.startEntityIndex];
-            const inputVal = prompt(
-                `🏛️ SIGEP Extractor AP (${entidades.length} entidades) - Configuración\n\n` +
-                    `Registros en BD local: ${window.sigepDataMap.size.toLocaleString()}\n` +
-                    `Introduce: indiceEntidad (1-${entidades.length} o #codigo), pagInicio, maxPagPorEntidad, fechaInicio, fechaFin\n` +
-                    `Sugerido actual: #${defaultConfig.startEntityIndex + 1} (entidad ${suggestedCode}), pág ${defaultConfig.startPage}\n` +
-                    `Ejemplos:\n` +
-                    `  - "1, 1, auto, 2026-08-01, 2026-12-31"\n` +
-                    `  - "#572, 1, auto" (iniciar desde entidad código 572)`,
-                `${defaultConfig.startEntityIndex + 1}, ${defaultConfig.startPage}, auto, ${defaultConfig.fechaInicio}, ${defaultConfig.fechaFin}`
-            );
-            config = parseConfigInput(inputVal, defaultConfig, entidades);
-        } catch {
-            console.warn('⚠️ Prompt cancelado o no disponible, usando configuración por defecto.');
+        if (fileConfig.promptForConfig) {
+            try {
+                const suggestedCode = entidades[defaultConfig.startEntityIndex];
+                const inputVal = prompt(
+                    `🏛️ SIGEP Extractor AP (${entidades.length} entidades) - Configuración\n\n` +
+                        `Registros en BD local: ${window.sigepDataMap.size.toLocaleString()}\n` +
+                        `Introduce: indiceEntidad (1-${entidades.length} o #codigo), pagInicio, maxPagPorEntidad, fechaInicio, fechaFin\n` +
+                        `Sugerido actual: #${defaultConfig.startEntityIndex + 1} (entidad ${suggestedCode}), pág ${defaultConfig.startPage}\n` +
+                        `Ejemplos:\n` +
+                        `  - "1, 1, auto, 2026-08-01, 2026-12-31"\n` +
+                        `  - "#572, 1, auto" (iniciar desde entidad código 572)`,
+                    `${defaultConfig.startEntityIndex + 1}, ${defaultConfig.startPage}, ${defaultConfig.maxPagesPerEntity ?? 'auto'}, ${defaultConfig.fechaInicio}, ${defaultConfig.fechaFin}`
+                );
+                config = parseConfigInput(inputVal, defaultConfig, entidades);
+            } catch {
+                console.warn('⚠️ Prompt cancelado o no disponible, usando configuración por defecto.');
+            }
+        } else {
+            console.log('⚙️ Configuración cargada desde archivo/global (sin prompt).');
         }
 
         console.log(
             `🎯 Configuración: Entidad inicial=${config.startEntityIndex + 1}/${entidades.length} (cód ${entidades[config.startEntityIndex]}), Pág inicial=${config.startPage}, Máx págs/entidad=${config.maxPagesPerEntity ?? 'auto'}, Fechas=${config.fechaInicio}..${config.fechaFin}`
         );
+
+        // Aplicar overrides runtime
+        const tipoBusqueda = fileConfig.tipoBusqueda || DEFAULT_TIPO_BUSQUEDA;
+        const tipoEntidadBusqueda = fileConfig.tipoEntidadBusqueda ?? DEFAULT_TIPO_ENTIDAD_BUSQUEDA;
+        const batchSize = fileConfig.batchSize;
+        const minPageDelayMs = fileConfig.minPageDelayMs;
+        const maxPageDelayMs = fileConfig.maxPageDelayMs;
+        const requestTimeoutMs = fileConfig.requestTimeoutMs;
+        const turnstileTimeoutMs = fileConfig.turnstileTimeoutMs;
+        const turnstileSitekey = fileConfig.turnstileSitekey || TURNSTILE_SITEKEY;
+        const maxPageRetries = fileConfig.maxPageRetries;
+        const maxRecoveryCycles = fileConfig.maxRecoveryCycles;
+        const autoDownloadInterval = fileConfig.autoDownloadInterval;
 
         // 3. Bucle principal: iterar entidades y paginar cada una
         window.__sigepScrapingActive = true;
@@ -630,7 +786,7 @@
             const entityLabel = `${entidadCode} (${entityIdx + 1}/${entidades.length})`;
             let currentPage = entityIdx === config.startEntityIndex ? config.startPage : 1;
             let entityTotalPages = config.maxPagesPerEntity;
-            let entityBatchSize = DEFAULT_BATCH_SIZE;
+            let entityBatchSize = batchSize;
             let entityRecordsAdded = 0;
             let entityHaltedOnError = false;
 
@@ -655,18 +811,19 @@
                 if (!window.__sigepScrapingActive) break;
 
                 const url = buildApiUrl(API_BASE_URL, {
-                    tipoBusqueda: DEFAULT_TIPO_BUSQUEDA,
+                    tipoBusqueda,
                     draw: currentPage,
                     entidadBusqueda: entidadCode,
-                    tipoEntidadBusqueda: DEFAULT_TIPO_ENTIDAD_BUSQUEDA,
+                    tipoEntidadBusqueda,
                     fechaInicio: config.fechaInicio,
                     fechaFin: config.fechaFin
                 });
 
-                let pageSucceeded = false;
-                let retryAttempt = 0;
+            let pageSucceeded = false;
+            let retryAttempt = 0;
+            let recoveryCycles = 0;
 
-                while (!pageSucceeded && retryAttempt < MAX_PAGE_RETRIES && window.__sigepScrapingActive) {
+                while (!pageSucceeded && retryAttempt < maxPageRetries && window.__sigepScrapingActive) {
                     retryAttempt++;
                     updateHUD({
                         records: window.sigepDataMap.size,
@@ -679,12 +836,29 @@
 
                     try {
                         const accessToken = sessionStorage.getItem('ps_accessToken') || '';
-                        const manualCaptcha = window.__sigepCaptchaToken || '';
-                        const headers = buildSessionHeaders(accessToken, manualCaptcha);
-                        const result = await fetchApiPage(url, headers, window.fetch.bind(window));
+                        const turnstileToken = await getTurnstileToken(window.turnstile, turnstileTimeoutMs, turnstileSitekey);
+                        const captchaToken = window.__sigepCaptchaToken || turnstileToken;
+                        if (!captchaToken) {
+                            window.__sigepScrapingPaused = true;
+                            updateHUD({
+                                entity: entityLabel,
+                                page: currentPage,
+                                totalPages: entityTotalPages ?? '--',
+                                status: 'Verificación',
+                                detail: 'No se pudo generar el token CAPTCHA. Complete la verificación en la página y pulse Reanudar.'
+                            });
+                            console.warn('⚠️ No se pudo obtener token de Turnstile; configure window.__sigepCaptchaToken manualmente.');
+                            while (window.__sigepScrapingPaused && window.__sigepScrapingActive) {
+                                await sleep(1000);
+                            }
+                            retryAttempt = 0;
+                            continue;
+                        }
+                        const headers = buildSessionHeaders(accessToken, captchaToken);
+                        const result = await fetchApiPage(url, headers, window.fetch.bind(window), requestTimeoutMs);
 
                         if (result.ok) {
-                            if (currentPage === 1 && result.lista.length >= DEFAULT_BATCH_SIZE) {
+                            if (currentPage === 1 && result.lista.length >= batchSize) {
                                 entityBatchSize = result.lista.length;
                             }
 
@@ -743,7 +917,7 @@
                                 `✅ Entidad ${entidadCode} (${entityIdx + 1}/${entidades.length}) | Pág ${currentPage}/${entityTotalPages ?? '--'} | recibidos=${result.lista.length} | +${newlyAdded.length} nuevos | Total: ${currentTotal}`
                             );
 
-                            if (currentTotal - lastAutoDownloadCount >= AUTO_DOWNLOAD_INTERVAL) {
+                            if (currentTotal - lastAutoDownloadCount >= autoDownloadInterval) {
                                 console.log(`💾 Guardado automático de seguridad (${currentTotal} registros)...`);
                                 window.descargarAvanceJSONL('sigep_ap_seguridad');
                                 lastAutoDownloadCount = currentTotal;
@@ -772,13 +946,13 @@
                             retryAttempt = 0;
                         } else {
                             console.warn(
-                                `⚠️ Error ${result.error} en entidad ${entidadCode} pág ${currentPage} (intento ${retryAttempt}/${MAX_PAGE_RETRIES}).`
+                                `⚠️ Error ${result.error} en entidad ${entidadCode} pág ${currentPage} (intento ${retryAttempt}/${maxPageRetries}).`
                             );
                             await sleep(2000 * retryAttempt);
                         }
                     } catch (err) {
                         console.warn(
-                            `⚠️ Excepción en entidad ${entidadCode} pág ${currentPage} (intento ${retryAttempt}/${MAX_PAGE_RETRIES}):`,
+                            `⚠️ Excepción en entidad ${entidadCode} pág ${currentPage} (intento ${retryAttempt}/${maxPageRetries}):`,
                             err
                         );
                         await sleep(2000 * retryAttempt);
@@ -786,19 +960,41 @@
                 }
 
                 if (!pageSucceeded) {
+                    if (recoveryCycles < maxRecoveryCycles && window.__sigepScrapingActive) {
+                        recoveryCycles++;
+                        console.warn(
+                            `❌ No se pudo consultar entidad ${entidadCode} pág ${currentPage} tras ${maxPageRetries} intentos. Reiniciando ciclo ${recoveryCycles}/${maxRecoveryCycles}...`
+                        );
+                        updateHUD({
+                            entity: entityLabel,
+                            page: currentPage,
+                            totalPages: entityTotalPages ?? '--',
+                            status: 'Reiniciando',
+                            detail: `Entidad ${entidadCode} pág ${currentPage}: ciclo ${recoveryCycles}/${maxRecoveryCycles}.`
+                        });
+                        await sleep(2000 * recoveryCycles);
+                        retryAttempt = 0;
+                        continue;
+                    }
+
                     console.error(
-                        `❌ No se pudo consultar entidad ${entidadCode} pág ${currentPage} tras ${MAX_PAGE_RETRIES} intentos. Pausando.`
+                        `❌ No se pudo consultar entidad ${entidadCode} pág ${currentPage} tras ${maxPageRetries} intentos y ${maxRecoveryCycles} reinicios. Pausando.`
                     );
                     entityHaltedOnError = true;
                     updateHUD({
                         entity: entityLabel,
                         page: currentPage,
                         totalPages: entityTotalPages ?? '--',
-                        status: 'Detenido',
-                        detail: `Detenido en entidad ${entidadCode} pág ${currentPage}. Puede hacer clic en "Descargar".`
+                        status: 'Pausado',
+                        detail: `Pausado en entidad ${entidadCode} pág ${currentPage}. Revise sesión/CAPTCHA y pulse Reanudar.`
                     });
-                    window.__sigepScrapingActive = false;
-                    break;
+                    window.__sigepScrapingPaused = true;
+                    while (window.__sigepScrapingPaused && window.__sigepScrapingActive) {
+                        await sleep(1000);
+                    }
+                    retryAttempt = 0;
+                    recoveryCycles = 0;
+                    continue;
                 }
 
                 if (!window.__sigepScrapingActive) break;
@@ -808,7 +1004,7 @@
                 }
 
                 currentPage++;
-                await randomDelay(MIN_PAGE_DELAY, MAX_PAGE_DELAY);
+                await randomDelay(minPageDelayMs, maxPageDelayMs);
             }
 
             if (entityHaltedOnError || !window.__sigepScrapingActive) break;
@@ -828,7 +1024,7 @@
             });
 
             if (entityIdx + 1 < entidades.length) {
-                await randomDelay(MIN_PAGE_DELAY, MAX_PAGE_DELAY);
+                await randomDelay(minPageDelayMs, maxPageDelayMs);
             }
         }
 

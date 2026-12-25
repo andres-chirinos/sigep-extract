@@ -8,6 +8,70 @@ const STATUS_FILE = process.env.STATUS_FILE || path.join(path.dirname(OUTPUT_FIL
 const TARGET_URL = 'https://sigep.gob.bo/rsportaltransparencia/#/portalHome/personal';
 const BATCH_SIZE = 10;
 const DELAY_BETWEEN_PAGES = parseInt(process.env.DELAY_BETWEEN_PAGES || '1800', 10);
+const INJECT_SCRIPT = (process.env.INJECT_SCRIPT || '').trim();
+const INJECT_CONFIG = (process.env.SIGEP_AP_CONFIG_PATH || process.env.INJECT_CONFIG || '').trim();
+
+function envStr(name, fallback = undefined) {
+    const v = process.env[name];
+    if (v === undefined || v === null || String(v).trim() === '') return fallback;
+    return String(v).trim();
+}
+function envBool(name, fallback) {
+    const v = envStr(name);
+    if (v === undefined) return fallback;
+    return !['0', 'false', 'no', 'off'].includes(v.toLowerCase());
+}
+function envInt(name, fallback) {
+    const v = envStr(name);
+    if (v === undefined) return fallback;
+    const n = parseInt(v, 10);
+    return Number.isNaN(n) ? fallback : n;
+}
+function envListInt(name, fallback) {
+    const v = envStr(name);
+    if (v === undefined) return fallback;
+    const items = v.split(/[\s,]+/).map(x => parseInt(x.trim(), 10)).filter(n => !Number.isNaN(n));
+    return items.length > 0 ? items : fallback;
+}
+function buildApConfigFromEnv() {
+    const cfg = {};
+    const tipoBusqueda = envStr('SIGEP_AP_TIPO_BUSQUEDA');
+    const tipoEntidadBusqueda = envStr('SIGEP_AP_TIPO_ENTIDAD_BUSQUEDA');
+    const fechaInicio = envStr('SIGEP_AP_FECHA_INICIO');
+    const fechaFin = envStr('SIGEP_AP_FECHA_FIN');
+    const entidades = envListInt('SIGEP_AP_ENTIDADES');
+    const startEntityIndex = envInt('SIGEP_AP_START_ENTITY_INDEX');
+    const startEntityCode = envInt('SIGEP_AP_START_ENTITY_CODE');
+    const startPage = envInt('SIGEP_AP_START_PAGE');
+    const maxPagesPerEntityRaw = envStr('SIGEP_AP_MAX_PAGES_PER_ENTITY');
+    const resumeFromSavedProgress = envBool('SIGEP_AP_RESUME_FROM_SAVED_PROGRESS', undefined);
+    const useExistingIndexedDB = envBool('SIGEP_AP_USE_EXISTING_INDEXEDDB', undefined);
+    const promptForConfig = envBool('SIGEP_AP_PROMPT_FOR_CONFIG', undefined);
+    const maxPageRetries = envInt('SIGEP_AP_MAX_PAGE_RETRIES');
+    const maxRecoveryCycles = envInt('SIGEP_AP_MAX_RECOVERY_CYCLES');
+    const requestTimeoutMs = envInt('SIGEP_AP_REQUEST_TIMEOUT_MS');
+    const autoDownloadInterval = envInt('SIGEP_AP_AUTO_DOWNLOAD_INTERVAL');
+    const turnstileSitekey = envStr('SIGEP_AP_TURNSTILE_SITEKEY');
+
+    if (tipoBusqueda !== undefined) cfg.tipoBusqueda = tipoBusqueda;
+    if (tipoEntidadBusqueda !== undefined) cfg.tipoEntidadBusqueda = tipoEntidadBusqueda;
+    if (fechaInicio !== undefined) cfg.fechaInicio = fechaInicio;
+    if (fechaFin !== undefined) cfg.fechaFin = fechaFin;
+    if (entidades !== undefined) cfg.entidades = entidades;
+    if (startEntityIndex !== undefined) cfg.startEntityIndex = Math.max(0, startEntityIndex - 0);
+    if (startEntityCode !== undefined) cfg.startEntityCode = startEntityCode;
+    if (startPage !== undefined) cfg.startPage = startPage;
+    if (maxPagesPerEntityRaw !== undefined) cfg.maxPagesPerEntity = maxPagesPerEntityRaw.toLowerCase() === 'auto' ? null : (parseInt(maxPagesPerEntityRaw, 10) || null);
+    if (resumeFromSavedProgress !== undefined) cfg.resumeFromSavedProgress = resumeFromSavedProgress;
+    if (useExistingIndexedDB !== undefined) cfg.useExistingIndexedDB = useExistingIndexedDB;
+    if (promptForConfig !== undefined) cfg.promptForConfig = promptForConfig;
+    if (maxPageRetries !== undefined) cfg.maxPageRetries = maxPageRetries;
+    if (maxRecoveryCycles !== undefined) cfg.maxRecoveryCycles = maxRecoveryCycles;
+    if (requestTimeoutMs !== undefined) cfg.requestTimeoutMs = requestTimeoutMs;
+    if (autoDownloadInterval !== undefined) cfg.autoDownloadInterval = autoDownloadInterval;
+    if (turnstileSitekey !== undefined) cfg.turnstileSitekey = turnstileSitekey;
+    return cfg;
+}
 
 // CLI: Modo independiente para muestreo rápido de registros ya descargados
 // Uso: node server_scraper.js --sample 500 [--seed 42]
@@ -359,6 +423,47 @@ async function run() {
     await page.waitForFunction(() => sessionStorage.getItem('ps_accessToken') !== null, { timeout: 30000 });
     await page.waitForFunction(() => typeof window.turnstile !== 'undefined' && typeof window.turnstile.render === 'function', { timeout: 30000 });
     console.log('[Servidor] Sesión establecida y Turnstile listo.');
+
+    if (INJECT_SCRIPT) {
+        let fileConfig = {};
+        if (INJECT_CONFIG && fs.existsSync(INJECT_CONFIG)) {
+            fileConfig = JSON.parse(fs.readFileSync(INJECT_CONFIG, 'utf8'));
+            console.log(`[Servidor] Cargando configuración base: ${INJECT_CONFIG}`);
+        } else if (INJECT_CONFIG) {
+            console.log(`[Servidor] INJECT_CONFIG no encontrado, se usará solo env: ${INJECT_CONFIG}`);
+        }
+
+        const envConfig = buildApConfigFromEnv();
+        const mergedConfig = { ...fileConfig, ...envConfig };
+        const configSource = Object.keys(mergedConfig).length > 0 ? JSON.stringify(mergedConfig) : null;
+        if (configSource) {
+            console.log(`[Servidor] Config AP aplicada (env sobreescribe archivo): ${Object.keys(envConfig).join(', ') || '(sin overrides env)'}`);
+        }
+
+        if (!fs.existsSync(INJECT_SCRIPT)) {
+            throw new Error(`INJECT_SCRIPT no encontrado: ${INJECT_SCRIPT}`);
+        }
+        const scriptSource = fs.readFileSync(INJECT_SCRIPT, 'utf8');
+        console.log(`[Servidor] Inyectando script de consola: ${INJECT_SCRIPT}`);
+        await page.evaluate((source, configJson, pathLabel, configLabel) => {
+            if (window.__sigepInjectedScriptPath === pathLabel) return;
+            window.__sigepInjectedScriptPath = pathLabel;
+            if (configJson) {
+                try {
+                    window.SIGEP_AP_CONFIG = JSON.parse(configJson);
+                    window.__sigepInjectedConfigPath = configLabel || null;
+                } catch (e) {
+                    console.error('[SIGEP] Config inválida:', e);
+                }
+            }
+            const s = document.createElement('script');
+            s.textContent = source;
+            (document.head || document.documentElement).appendChild(s);
+            s.remove();
+        }, scriptSource, configSource, INJECT_SCRIPT, INJECT_CONFIG || null);
+        console.log('[Servidor] Script inyectado. Manteniendo sesión abierta (reinicio del contenedor volverá a inyectarlo).');
+        await new Promise(() => {});
+    }
 
     // PREGUNTAR CONFIGURACIÓN AL USUARIO (Inicio, Fin, Salto, Muestra Simple)
     const config = await askScrapingConfig(page, {

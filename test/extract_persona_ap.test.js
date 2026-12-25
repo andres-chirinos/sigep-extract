@@ -20,6 +20,7 @@ const {
     sampleItems,
     stripInternalFields,
     buildSessionHeaders,
+    resolveApiErrorMessage,
     fetchApiPage
 } = require('../scripts/extract_persona_ap');
 
@@ -166,6 +167,68 @@ test('buildSessionHeaders attaches bearer and optional captcha cleanly', () => {
     const empty = buildSessionHeaders('', '');
     assert.equal(empty.Authorization, undefined);
     assert.equal(empty.Captcha, undefined);
+});
+
+test('resolveApiErrorMessage extracts SIGEP error messages from 500 payloads', () => {
+    const body = {
+        data: {
+            errores: [{ mensaje: 'No se ha enviado el token al servicio', causa: 'El servicio requiere token' }]
+        }
+    };
+    assert.equal(resolveApiErrorMessage(body), 'No se ha enviado el token al servicio');
+    assert.equal(resolveApiErrorMessage({ data: {} }), null);
+});
+
+test('fetchApiPage flags token-related 500 responses for manual verification', async () => {
+    const testUrl = buildApiUrl(API_BASE_URL, { entidadBusqueda: 124, draw: 1 });
+    const body = {
+        data: {
+            errores: [{ mensaje: 'No se ha enviado el token al servicio', causa: 'El servicio requiere token' }]
+        }
+    };
+
+    const tokenError = await fetchApiPage(
+        testUrl,
+        buildSessionHeaders('tok'),
+        async () => makeJsonResponse(body, 500)
+    );
+    assert.equal(tokenError.ok, false);
+    assert.equal(tokenError.status, 500);
+    assert.equal(tokenError.needsUserAction, true);
+    assert.match(tokenError.error, /No se ha enviado el token al servicio/);
+});
+
+test('fetchApiPage reports API timeouts without propagating AbortError', async () => {
+    const testUrl = buildApiUrl(API_BASE_URL, { entidadBusqueda: 124, draw: 1 });
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalAbortController = globalThis.AbortController;
+    globalThis.setTimeout = (fn) => {
+        fn();
+        return 1;
+    };
+    globalThis.AbortController = class {
+        constructor() {
+            this.signal = { addEventListener() {}, removeEventListener() {} };
+        }
+        abort() {}
+    };
+
+    let timeoutError;
+    try {
+        timeoutError = await fetchApiPage(testUrl, buildSessionHeaders('tok'), async () => {
+            const err = new Error('signal is aborted without reason');
+            err.name = 'AbortError';
+            throw err;
+        });
+    } finally {
+        globalThis.setTimeout = originalSetTimeout;
+        globalThis.AbortController = originalAbortController;
+    }
+
+    assert.equal(timeoutError.ok, false);
+    assert.equal(timeoutError.status, 0);
+    assert.equal(timeoutError.needsUserAction, false);
+    assert.match(timeoutError.error, /Timeout/);
 });
 
 test('fetchApiPage parses 200 JSON and flags 401/403 or HTML for manual user verification', async () => {
